@@ -33,9 +33,17 @@ process, with its own process limits.
 
 **v2.1 adds** (section 11, "Sharing models"):
 
-- the `load` operator, and `GET /models/{name}/export`: models move between sandboxes by link, as plain numbers.
+- the `load` operator, and `GET /models/{name}/export`: models move between sandboxes by link.
 
-**Not yet:** the EDC connector, authentication, async jobs, streaming, and sharing `gbr` models.
+**v3 adds** (sections 11 and 17): training as a workflow of steps that the code generator composes:
+
+- `lag`, and `sin`, `cos`, `pi` in expressions, to make a model's inputs by hand; the split is a `map`;
+- `train`, which saves the model with its recipe (the steps that made its inputs), and `prepare`, which runs it
+  again; `predict`, `forecast` and `finetune` work on the input columns; `evaluate` writes its scores on a model's
+  card; `fit` and `holdout` are gone;
+- models are shared as their files (card and `.joblib`), so any algorithm can be shared.
+
+**Not yet:** the EDC connector, authentication, async jobs, streaming, and a signature on shared models.
 
 **No compatibility target.** This is a new project. The Java runtimes (`edc-connectors/chain-runtime/` and the
 connector filter) are only a reference for what the operators do. Compatibility with `plan-orch` is not a goal.
@@ -315,7 +323,7 @@ Java expression → expression here:
 | `GET /operators` | | 200: every operator: `op`, `family` (stream or ml), `description`, and the JSON `schema` of its parameters (section 11) |
 | `GET /models` | | 200: the card of every trained model; a model that can be shared has `export`, the link of its export |
 | `GET /models/{name}` | | 200: one card; 404 if there is no such model |
-| `GET /models/{name}/export` | | 200: `[record]`, the model as plain numbers, a source for `load` (section 11); 400 for a `gbr` model; 404 if there is no such model |
+| `GET /models/{name}/export` | | 200: `[record]`, the model's card and its `.joblib` file (base64, with its sha256 and library versions), a source for `load` (section 11); 400 for a model of the old `fit`; 404 if there is no such model |
 | `GET /health` | | 200 |
 
 Errors, always in JSON:
@@ -439,7 +447,7 @@ code-generated-on-demand-sandbox/
     services/builders/          stream.py, ml.py: one builder per operator
     services/catalogue.py       the operator catalogue (GET /operators)
     models/chain_json.py        the chain JSON; models/steps/stream.py and ml.py: one model per operator
-    models/model_record.py      ModelRecord: a shared model as plain numbers (export, load)
+    models/model_record.py      ModelRecord: a shared model, its card and its file (export, load)
     models/chain.py             Chain: source and steps, ready to run                  Chain
     models/rows.py              Rows: the list of dicts and its interval               Row
     models/time.py              Timestamp (compare with text, between, slot); text <-> time   Time
@@ -448,7 +456,7 @@ code-generated-on-demand-sandbox/
     policy/                     policy.py, sources.py, rules.py, policy_checker.py     AllowedSources, PolicyChecker
     operations/base.py          Operation, CombinesChains, RunContext                  Operation, CombinesChains
     operations/stream/          filter, map, reduce/ (a package), join, union, top, lag, collect   *Operation
-    operations/ml/              fit, finetune, load, predict, forecast, evaluate, embed, similarity
+    operations/ml/              train, prepare, finetune, load, predict, forecast, evaluate, embed, similarity
     ml/                         features, algorithms, trained models, metrics, profiles, vectors, sharing
     store/model_store.py        the trained models and their cards
   tests/
@@ -494,28 +502,34 @@ For manual runs, any link works as a source, for example the existing data servi
 
 The ML operators train, use and compare models, in the same chain format as the stream operators. They are kept
 minimal on purpose: the point is how a capability (a forecast, a model) is obtained, derived and reused across
-microgrids (section 16), not the accuracy of the models.
+microgrids (section 16), not the accuracy of the models. Training is a workflow of steps that a code generator
+composes (section 17): the inputs are columns made by `lag` and `map`, the split is a `map`, `train` learns, and
+`predict`, `filter` and `evaluate` test.
 
 | op | JSON | Gives |
 |---|---|---|
-| `fit` | `model`, `target`, `lags`, `calendar` (`hour`, `weekday`, `month`), `algo`, `params`, `holdout` | One row: the card of the trained model, which is saved in the model store |
-| `train` | `model`, `target`, `features` (columns made by `lag` and `map`), `where`, `algo`, `params` | The rows, unchanged; the model is saved with its recipe (section 17) |
-| `finetune` | `model` (the source), `as` (the new name), `alpha`, and `where` (source made by `train`) or `holdout` (source made by `fit`) | Source made by `train`: the rows, unchanged. Source made by `fit`: one row, the card of the adapted model. Saved under `as` |
+| `train` | `model`, `target`, `features` (columns made by `lag` and `map`), `where`, `algo`, `params` | The rows, unchanged; the model is saved with its recipe |
+| `prepare` | `model` | The rows, with the model's inputs made by its recipe |
+| `finetune` | `model` (the source), `as` (the new name), `alpha`, `where` | The rows, unchanged; the adapted model is saved under `as` |
 | `load` | `from` (a chain that gives one model record), `as` (default: the record's name) | The rows, unchanged; the model is saved in the model store |
-| `prepare` | `model` | The rows, with the model's inputs made by its recipe (models made by `train`) |
-| `predict` | `model`, `as` | The rows, with the model's prediction. Model made by `train`: from its feature columns, `null` where one is missing. Model made by `fit`: rows without every lag are dropped |
-| `forecast` | `model`, `steps`, `as` | Only the next `steps` rows after the last `ts`: `{ts, <as>}`. For a model made by `train`, each new row's inputs are made by its recipe (section 17) |
-| `evaluate` | `actual`, `predicted` | One row: `n`, `mae`, `rmse`, `mape` (%); rows with a null are skipped |
+| `predict` | `model`, `as` | The rows, with the model's prediction from its feature columns; `null` where one is missing |
+| `forecast` | `model`, `steps`, `as` | Only the next `steps` rows after the last `ts`: `{ts, <as>}`; each new row's inputs are made by the recipe |
+| `evaluate` | `actual`, `predicted`, `model` | One row: `n`, `mae`, `rmse`, `mape` (%); rows with a null are skipped. With `model`, the scores also go on that model's card, and the row names the model |
 | `embed` | `field`, `by`, `normalize`, `as` | One row per group: the hour-of-day profile (24 numbers) and `days` |
 | `similarity` | `field`, `metric` (`distance`, `cosine`), `with`, `as` | The rows, with the distance (or cosine) of their vector to the one row of `with` |
 
-### Features
+### Inputs and the recipe
 
-A model predicts its target from **lags** and the **calendar**. `lag_k` is the target k time steps before `ts`
-(k × the interval of the rows). A calendar feature is written as its sine and cosine, so 23:00 is close to 00:00.
-The rows need `ts` and a known interval, so a chain on raw readings reduces them first (`"window": "1h"`). A model
-only takes rows with the interval it was trained on; any other interval is a 400 that says which window to use.
-`forecast` is recursive: each step uses the actual values before it, then the values it forecast.
+A model's inputs are columns of the rows, made by the steps before `train`: `lag` for earlier values
+(`kw_lag_24`: the value 24 time steps before), and `map` for anything written by hand (the hour on a circle:
+`sin(2 * pi * ts.hour / 24)`; a weekend flag; a weather field joined in before). `train` saves the `lag` and `map`
+steps just before it as the model's **recipe**; `prepare` runs it again on new rows, and `forecast` runs it at
+each future step, so the inputs are always made as in training. Section 17 has the details and the rules.
+
+The rows need `ts` and a known interval for `lag`, so a chain on raw readings reduces them first (`"window": "1h"`).
+A model only takes rows with the interval it was trained on; any other interval is a 400 that says which window to
+use. `forecast` is recursive: each step uses the actual values before it, then the values it forecast; its inputs
+may only come from `ts` and earlier values.
 
 ### Algorithms
 
@@ -527,8 +541,8 @@ only takes rows with the interval it was trained on; any other interval is a 400
 
 The algorithm, its parameters and their ranges are checked when the chain is parsed, before anything runs, so a
 policy can later limit them in the same place. `src/ml/algorithms.py` holds the list. All three train in under a
-second on a month of hourly rows. On the held-out day of the test data (lags 1, 2, 24; hour and weekday), the MAE
-in kW was:
+second on a month of hourly rows. On a held-out day of the test data (inputs: lags 1, 2, 24; hour and weekday), the
+MAE in kW was:
 
 | | MG1 | MG2 | MG12 |
 |---|---|---|---|
@@ -536,60 +550,81 @@ in kW was:
 | `gbr` (200 trees, depth 3, learning rate 0.05) | 12.2 | 9.8 | 10.8 |
 | `mlp` (defaults) | 18.4 | 12.2 | 14.1 |
 
-One day is a noisy score (section 16); the table only shows that the three are in the same range.
-
-`finetune` works on all three (the correction is a ridge regression on top of any source). Only `linear` models can
-be shared yet.
+One day is a noisy score (section 16); the table only shows that the three are in the same range. `finetune` and
+sharing work with all three.
 
 ### The model store, and models as assets
 
-`<model_dir>/<name>.joblib` holds the estimator and its features; `<name>.json` is the **card**, the model as an
-asset: `kind` (`trained`, `adapted` or `loaded`), `algo`, `params`, `features`, `target`, `lags`, `calendar`,
-`interval_minutes`, `rows`, `holdout_rows`, `first_ts` and `last_ts` of the training rows, `mae` and `rmse` on the
-holdout rows, `source_model` (the model it was adapted or loaded from), `created_at`. `GET /models` and
-`GET /models/{name}` return the cards, never the files. A model saved again under the same name replaces the old
-one. Model names may only hold letters, digits and `_ . -`, because they become file names.
+`<model_dir>/<name>.joblib` holds the estimator and its inputs; `<name>.json` is the **card**, the model as an
+asset:
 
-joblib files are loaded only from this folder, which only this sandbox writes: loading someone else's joblib file
-can run code. Models move between sandboxes as plain numbers instead ("Sharing models" below). In the use-case
-tests, all the microgrids share one sandbox and its store; `tests/test_model_sharing.py` runs one sandbox per node.
+| Field | What it says |
+|---|---|
+| `name`, `kind` | `trained` (train), `adapted` (finetune) or `loaded` (load) |
+| `algo`, `params` | how it learns (`finetune_alpha` added for an adapted model) |
+| `target`, `features`, `interval_minutes`, `recipe` | what it predicts, from which columns, made by which steps |
+| `rows`, `skipped_rows`, `first_ts`, `last_ts` | the rows it was trained on |
+| `mae`, `rmse`, `mape`, `evaluated_rows`, `evaluated_from`, `evaluated_to` | its scores, once `evaluate` has scored it with `"model"` (`null` before: `train` does not test) |
+| `source_model` | the model it was adapted or loaded from |
+| `saved_with` | the Python, scikit-learn and joblib versions that wrote its file |
+| `created_at` | when it was made |
+
+`GET /models` and `GET /models/{name}` return the cards, each with `export`, the link of its export. A model saved
+again under the same name replaces the old one. Model names may only hold letters, digits and `_ . -`, because they
+become file names. A model saved by the `fit` operator of earlier versions (a card without a recipe) is listed, but
+using or exporting it is a 400 that asks to train it again; its file is never unpickled.
+
+In the use-case tests, all the microgrids share one sandbox and its store; `tests/test_model_sharing.py` runs one
+sandbox per node.
 
 ### Transfer: finetune
 
 The adapted model is the source model plus a correction learned on the local rows: prediction = source(x) +
-residual(x), where the residual is a ridge regression trained on (local value - source prediction). A larger
-`alpha` keeps the correction smaller, so the model stays closer to the source. This is transfer learning in its
-simplest form, but it has the property UC3 needs: a microgrid with a few days of data starts from the knowledge of
-another one.
+residual(x), where the residual is a ridge regression trained on (local value - source prediction), on the source's
+feature columns, from the rows where `where` is `True`. A larger `alpha` keeps the correction smaller, so the model
+stays closer to the source. This is transfer learning in its simplest form, but it has the property UC3 needs: a
+microgrid with a few days of data starts from the knowledge of another one. The correction works on top of any
+algorithm.
 
 ### Sharing models: export and load
 
-Each node has its own sandbox and model store. A model goes from one to another by link:
+Each node has its own sandbox and model store. A model goes from one to another by link, as its files:
 
-1. **Export.** `GET /models/{name}/export` replies with a list of one record: the card of the model, plus `format`,
-   `coef` and `intercept`. The card in `GET /models` gives this link as `export`. The record is a normal source
-   reply, so the link can be an EDC asset like any data link.
-2. **Load.** `{"op": "load", "from": {"source": "<export link>"}, "as": "<name>"}` fetches the record, checks it
-   (`models/model_record.py`), and saves the model in the local store with `kind: "loaded"` and `source_model`. The
-   incoming rows pass through unchanged, so the next steps (`predict`, `forecast`, `finetune`) can use the model in
-   the same request.
+1. **Export.** `GET /models/{name}/export` replies with a list of one record: the model's card, plus
+   `"format": "joblib"`, `file` (the `.joblib` file in base64), `sha256` (of the file) and `saved_with`. The card in
+   `GET /models` gives this link as `export`. The record is a normal source reply, so the link can be an EDC asset
+   like any data link.
+2. **Load.** `{"op": "load", "from": {"source": "<export link>"}, "as": "<name>"}` fetches the record and checks,
+   in order: its shape (`models/model_record.py`), the model name, the scikit-learn version (major.minor must be
+   this sandbox's: a file pickled by another version may not load, or may predict differently), the hash of the file,
+   that the file unpickles to an estimator and its inputs, that the file and the card agree on the target and
+   features, and the recipe (only `lag` and `map` steps, readable and allowed, as in a chain). Then it saves the file
+   and the card in the local store, with `kind: "loaded"` and `source_model`. Any failure is a 400 at the `load`
+   step, and nothing is saved. The incoming rows pass through unchanged, so `prepare`, `predict`, `forecast` and
+   `finetune` can use the model in the same request.
 
 ```json
-{"source": "http://localhost:4001/microgrids/11/readings?start=2026-07-15&end=2026-07-18",
+{"source": "http://localhost:4001/microgrids/11/readings?start=2026-07-14&end=2026-07-18",
  "steps": [
    {"op": "reduce", "window": "1h", "aggregate": {"kw": "mean"}},
    {"op": "load", "from": {"source": "http://node12:8095/models/mg12_demand/export"}, "as": "mg12_demand"},
-   {"op": "finetune", "model": "mg12_demand", "as": "mg11_from_mg12", "holdout": 24}]}
+   {"op": "prepare", "model": "mg12_demand"},
+   {"op": "map", "set": {"set": "'test' if ts >= '2026-07-18' else 'train'"}},
+   {"op": "finetune", "model": "mg12_demand", "as": "mg11_from_mg12", "where": "set == 'train'"},
+   {"op": "predict", "model": "mg11_from_mg12", "as": "kw_pred"},
+   {"op": "filter", "where": "set == 'test'"},
+   {"op": "evaluate", "actual": "kw", "predicted": "kw_pred", "model": "mg11_from_mg12"}]}
 ```
 
-Format `linear`, the only one for now: prediction = `intercept` + Σ `coef[i]` × feature `i`, with the features in
-the order of `features` (the lags, then each calendar name as sine and cosine). The record holds names and numbers
-only, so loading it cannot run code. `load` refuses a record whose format is unknown, whose `coef` does not have
-one number per feature, whose lags or calendar names are not those `fit` allows, or whose numbers are not finite.
+Any model can be shared: `linear`, `gbr`, `mlp`, adapted and loaded ones. A loaded model predicts and forecasts
+exactly as the original (the tests compare them to a relative 10⁻⁹).
 
-What can be shared: models trained with `linear`, and models adapted from them (source + correction is again one
-linear model). Loaded models can be shared on. `gbr` models cannot yet: their export is a 400, and their card has no
-`export` link.
+**Security.** Unpickling the file runs code written by the exporting sandbox. That is accepted because every run of
+the sandbox is isolated (the EDC connector runs it sandboxed). Two limits stay: within a run, that code can do what
+the sandbox process can, including writing to the model store, which outlives the run; and `sha256` only shows that
+the file was not damaged on the way, not who made it. A signature by the exporting connector would close the second
+one. Until task 9 of v3 (section 17), models travelled as plain numbers (linear models only), so that nothing was
+unpickled; the user chose the files, to share every algorithm.
 
 Why the link is a chain under `from`, not a `url` parameter: a chain fetches nothing but its sources. The model link
 is checked by the policy, listed by `/chains/check`, bounded by the fetch limits and named in errors
@@ -611,39 +646,44 @@ only use the operators the catalogue lists (section 16).
 
 ### Examples
 
-A training pipeline (the chain a generator writes for a microgrid without a demand model):
+`examples/train_mg1_demand.json`: a training workflow (the chain a generator writes for a microgrid without a demand
+model): the inputs, the split, training, and the test, whose scores go on the model's card.
 
 ```json
-{"source": "http://localhost:8000/microgrids/1/readings",
+{"source": "http://localhost:4001/microgrids/1/readings?start=2026-07-01&end=2026-07-30",
  "steps": [
    {"op": "reduce", "window": "1h", "aggregate": {"kw": "mean"}},
-   {"op": "fit", "model": "mg1_demand_model", "target": "kw", "lags": [1, 2, 24], "calendar": ["hour", "weekday"],
-    "holdout": 24}]}
+   {"op": "lag", "field": "kw", "lags": [1, 2, 24]},
+   {"op": "map", "set": {
+     "hour_sin": "sin(2 * pi * ts.hour / 24)", "hour_cos": "cos(2 * pi * ts.hour / 24)",
+     "day_sin": "sin(2 * pi * ts.weekday() / 7)", "day_cos": "cos(2 * pi * ts.weekday() / 7)"}},
+   {"op": "map", "set": {"set": "'test' if ts >= '2026-07-30' else 'train'"}},
+   {"op": "train", "model": "mg1_demand", "target": "kw",
+    "features": ["kw_lag_1", "kw_lag_2", "kw_lag_24", "hour_sin", "hour_cos", "day_sin", "day_cos"],
+    "where": "set == 'train'", "algo": "linear"},
+   {"op": "predict", "model": "mg1_demand", "as": "kw_pred"},
+   {"op": "filter", "where": "set == 'test'"},
+   {"op": "evaluate", "actual": "kw", "predicted": "kw_pred", "model": "mg1_demand"}]}
 ```
 
-The load of the next 4 hours, with that model:
+The load of the next 4 hours, with that model (its recipe makes the inputs of each new hour):
 
 ```json
-{"source": "http://localhost:8000/microgrids/1/readings",
+{"source": "http://localhost:4001/microgrids/1/readings?start=2026-07-30&end=2026-07-30",
  "steps": [
    {"op": "reduce", "window": "1h", "aggregate": {"kw": "mean"}},
-   {"op": "forecast", "model": "mg1_demand_model", "steps": 4, "as": "load"}]}
+   {"op": "forecast", "model": "mg1_demand", "steps": 4, "as": "load"}]}
 ```
 
-MG1's model adapted to 4 days of MG11, and validated on the last of them:
-
-```json
-{"source": "http://localhost:8000/microgrids/11/readings?start=2026-07-15&end=2026-07-18",
- "steps": [
-   {"op": "reduce", "window": "1h", "aggregate": {"kw": "mean"}},
-   {"op": "finetune", "model": "mg1_demand_model", "as": "mg11_from_mg1", "holdout": 24}]}
-```
+`examples/finetune_mg1_to_mg12.json`: MG1's model adapted to a week of MG12, both models predicting the following
+days, and their errors compared, in one request. `tests/integration/` holds five request bodies that train,
+evaluate, fine-tune, transfer to a second sandbox and forecast, in that order.
 
 ### Not yet
 
-Jobs for long runs (`POST /jobs`); sharing `gbr` models (their trees as JSON, or ONNX); forecasting several steps at once (direct
-multi-output); a `featurize` operator to see the features (they are built inside the operators, from the card, so
-they are always the same for training and use).
+Jobs for long runs (`POST /jobs`); forecasting with inputs that need future values (a weather forecast under
+`with`); forecasting several steps at once (direct multi-output); a signature on shared models; fine-tuning that
+keeps training an `mlp` network's own weights (today the correction is a ridge regression on top).
 
 ## 12. Changes from the Java runtime
 
@@ -779,9 +819,21 @@ Added for v2 (2026-11-20):
 Added for v2.1 (2026-11-23):
 
 18. Models move between sandboxes as a record of plain numbers (`GET /models/{name}/export`), never as model files;
-    linear models first.
+    linear models first. *Replaced by 23.*
 19. `load` takes the model link as a chain under `from`, not as a `url` parameter, so a chain fetches nothing but its
     sources. It passes the rows through, so a model can be loaded and used in one request.
+
+Added for v3 (2026-11-23, section 17):
+
+20. Training is composed of steps: `lag` and `map` make the inputs (written by hand), the split is a `map`, `train`
+    learns from named columns, and `predict`, `filter` and `evaluate` test. `fit` and `holdout` are removed.
+21. `train` and `finetune` let the rows pass through. `train` saves the `lag` and `map` steps before it as the
+    model's recipe; `prepare` and `forecast` run it again, so the inputs at use are made as in training.
+22. `evaluate` with `"model"` writes its scores on that model's card: the card's quality comes from a test the chain
+    composes, not from inside the training operator.
+23. Models move between sandboxes as their files: the card and the `.joblib` file, with its sha256 and library
+    versions. Unpickling runs the exporter's code; this is accepted because every run of the sandbox is isolated.
+    Every algorithm can be shared.
 
 ## 16. The use cases in the tests: code generated on demand
 
@@ -804,7 +856,7 @@ stand-ins for them, so the tests can drive the sandbox over HTTP as the system w
 
   | Capability | Needs | Chain |
   |---|---|---|
-  | `demand_model` | `load_readings` | reduce 1h, `fit` (the training pipeline) |
+  | `demand_model` | `load_readings` | the training workflow, step by step: reduce 1h; `lag` 1, 2, 24; the hour and weekday on a circle (`map`); the split (`map`: every 7th day of the month is for testing); `train`; `predict`, `filter`, `evaluate` with `"model"` (the scores go on the model's card, and the reply names the model) |
   | `demand_forecast` | `load_readings`, `demand_model` | reduce 1h, `forecast` 4 steps |
   | `consumer_flexibility` | `demand_forecast`, `load_readings` | the forecast chain, then the hourly baseline joined on the hour, `max(0, load - baseline)` |
 
@@ -823,7 +875,8 @@ For each microgrid of a step (`tests/scenario/orchestrator.py`):
 
    Only then is the recipe registered; the next microgrid that lacks the capability reuses it without asking the
    generator. A recipe that trains a model adds the model as an asset of that microgrid, so later steps use it
-   instead of training again.
+   instead of training again. Such a recipe ends with `evaluate` and `"model"`: its output names the model
+   (`model`) and gives its score (`mae`).
 
 ### UC1 (`tests/test_uc1_workflow.py`)
 
@@ -847,28 +900,32 @@ A microgrid with 4 days of history needs a demand model (`tests/scenario/adaptat
 
 1. discovery: the demand models of the other microgrids;
 2. suitability: their microgrids ranked by the distance of their profile to the target's (`embed`, `similarity`);
-3. candidates: train on its own days; and for the closest source (or the `max_sources` closest), reuse its model
-   as it is, or adapt it (`finetune`);
+3. candidates: train on its own days (the training workflow, with the last day as the test); and for the closest
+   source (or the `max_sources` closest), reuse its model as it is (`prepare`, `predict`), or adapt it (`prepare`,
+   `finetune` on the days before the last);
 4. validation: every candidate is scored on the last day of the target's history;
 5. the best becomes the target's `demand_model` asset, with where it came from; the UC1 steps then use it.
 
 | Scope | Ranking | Chosen | MAE on the next 2 days: chosen / local only |
 |---|---|---|---|
 | MG3 alone | none | trained on its own 4 days: the workflow does not break | 36.9 kW (no other choice) |
-| MG3 with MG1 | MG1 | MG1's model adapted to MG3 | 20.7 / 36.9 kW |
-| MG11 with MG1 and MG12 | MG12 (distance 148), MG1 (585) | MG12's model as it is | 11.8 / 43.3 kW |
+| MG3 with MG1 | MG1 (distance 114) | MG1's model adapted to MG3 | 21.2 / 36.9 kW |
+| MG11 with MG1 and MG12 | MG12 (distance 148), MG1 (585) | MG12's model as it is | 11.7 / 43.3 kW |
+
+Measured with the step-by-step recipes of v3. With `fit` (v2) they were 36.9, 20.7 and 11.8 kW: the same choices,
+the same ranking, the same inputs; only the source models' test rows differ (every 7th day instead of the last day).
 
 What the tests also show: with `max_sources` = 2 (both sources tried: 5 candidates instead of 3), the choice is
-still about twice as good as training locally, but one validation day favours MG1's adapted model (22.2 kW on the
-next days), where MG12's model as it is (11.8 kW) was the better choice. Ranking by similarity first is cheaper
+still about twice as good as training locally, but one validation day favours MG1's adapted model (validation
+9.5 kW; 22.6 kW on the next days), where MG12's model as it is (11.7 kW) was the better choice. Ranking by similarity first is cheaper
 and, here, also better; a longer validation would make the choice more reliable.
 
-## 17. Step-by-step training (v3, in progress)
+## 17. Step-by-step training (v3)
 
-**Why.** `fit` hides six steps in one operator: it builds the lags and the calendar inputs, splits off the holdout
-rows, scales (for `mlp`), trains, scores and saves. A code generator can only fill in its settings. v3 splits
-training into operators, so that the LLM composes the training workflow, and so that each step can be a step the
-generator fills in when a workflow lacks it. Agreed with the user on 2026-11-23.
+**Why.** Until v3, `fit` hid six steps in one operator: it built the lags and the calendar inputs, split off the
+holdout rows, scaled (for `mlp`), trained, scored and saved. A code generator could only fill in its settings. v3
+splits training into operators, so that the LLM composes the training workflow, and so that each step can be a step
+the generator fills in when a workflow lacks it. Agreed with the user on 2026-11-23; `fit` is gone.
 
 ```json
 {"source": "http://localhost:4001/microgrids/2/readings?start=2026-07-03&end=2026-07-30",
@@ -885,23 +942,23 @@ generator fills in when a workflow lacks it. Agreed with the user on 2026-11-23.
     "where": "set == 'train'", "algo": "gbr", "params": {"n_estimators": 200}},
    {"op": "predict", "model": "mg2_demand", "as": "kw_pred"},
    {"op": "filter", "where": "set == 'test'"},
-   {"op": "evaluate", "actual": "kw", "predicted": "kw_pred"}]}
+   {"op": "evaluate", "actual": "kw", "predicted": "kw_pred", "model": "mg2_demand"}]}
 ```
 
 **The pieces**
 
 | Piece | What it does |
 |---|---|
-| `lag` (new) | Adds `<field>_lag_<k>`: the value k rows of the time step earlier; `by` keeps series apart. Rows without every lag are dropped, so later expressions never meet a missing lag |
-| `map` (exists) | Every other input, written by hand: calendar (`sin`, `cos`, `pi` are added to expressions), flags, weather joined in before |
+| `lag` | Adds `<field>_lag_<k>`: the value k time steps earlier; `by` keeps series apart. Rows without every lag are dropped, so later expressions never meet a missing lag (section 5) |
+| `map` | Every other input, written by hand: the calendar (`sin`, `cos`, `pi` in expressions), flags, weather joined in before |
 | split | Not an operator: a `map` that labels each row (`set`), then `where` in `train` and a `filter` before `evaluate` |
-| `train` (new) | Learns `target` from the `features` columns, on the rows that match `where`; `algo` and `params` as for `fit`. Saves the model with its features and its **recipe**: the `lag` and `map` steps before it, as written. The rows pass through |
-| `prepare` (new) | Replays a model's recipe on new rows, so the inputs at use are made exactly as at training |
+| `train` | Learns `target` from the `features` columns, on the rows where `where` is `True`. Saves the model with its features and its **recipe**: the `lag` and `map` steps before it, as written. The rows pass through |
+| `prepare` | Runs a model's recipe on new rows, so the inputs at use are made exactly as at training |
 | `predict` | Reads the model's feature columns from the rows |
-| `forecast` | Replays the recipe at each future step: adds the next row, recomputes the inputs, predicts, fills in the value |
-| `finetune` | Trains its correction on the source model's feature columns, with `where`; the rows pass through |
-| export, `load` | The record carries the features and the recipe; a loaded recipe may only hold `lag` and `map` steps |
-| `fit` | Removed at the end (task 8): one way to train |
+| `forecast` | Runs the recipe at each future step: adds the next row, makes its inputs, predicts, fills in the value |
+| `finetune` | Learns its correction on the source model's feature columns, with `where`; the rows pass through |
+| `evaluate` | With `"model"`, writes its scores on that model's card |
+| export, `load` | The model's card and file; a loaded recipe may only hold `lag` and `map` steps |
 
 **Tasks**, one at a time, each with its tests:
 
@@ -911,46 +968,42 @@ generator fills in when a workflow lacks it. Agreed with the user on 2026-11-23.
 | 2 | `lag`, with `by` | done |
 | 3 | `train`: features, `where`, recipe, the card | done |
 | 4 | `predict` on feature columns; `prepare` | done |
-| 5 | `forecast` that replays the recipe | done |
+| 5 | `forecast` that runs the recipe | done |
 | 6 | `finetune` on feature columns, passing the rows through | done |
-| 7 | Sharing: the record with features and recipe | done |
-| 8 | Remove `fit`; the UC1 and UC3 recipes and the examples as step-by-step chains; policy, README | |
+| 7 | Sharing: the record with features and recipe | done, then replaced by 9 |
+| 8 | Remove `fit` and `holdout`; `evaluate` with `"model"`; the UC1 and UC3 recipes and the examples as step-by-step chains; policy, docs | done |
+| 9 | Sharing models as their files (card and `.joblib`), for every algorithm | done |
 
-**`train` as built (task 3)**
+**`train` (task 3)**
 
 - Rows whose target or a feature is missing, or not a finite number, are skipped; `True`/`False` count as 1/0.
   A feature or target that **no** row has is an error (a typo, not a row to skip). At least 10 rows must remain.
 - `where` must give `True` or `False`, as in `filter`. The target cannot also be a feature.
-- The card: `kind: "trained"`, `algo`, `params`, `target`, `features`, `interval_minutes` (of the rows, or `null`),
-  `recipe`, `rows` (trained on), `skipped_rows`, `first_ts`, `last_ts`, `mae` and `rmse` (`null`: train does not
-  test), `source_model`, `created_at`. `GET /models/{name}` returns it.
+- The card is described in section 11. Its `mae` stays `null` until `evaluate` scores the model with `"model"`.
 - **The recipe** is filled in by the parser (`services/recipe.py`), which sees the steps before `train` in its own
   chain. Walking back from `train`: `lag` and `map` steps are taken, `filter` steps are passed over (they choose
   rows, they make no inputs), and any other step (`reduce`, `join`, ...) ends the recipe. The steps are kept as
   written, without the keys left at their defaults.
-- A linear model made by `train` can be shared like any linear model (task 7).
 
-**`predict` and `prepare` as built (task 4)**
+**`predict` and `prepare` (task 4)**
 
-- `predict` on a model made by `train` reads the model's feature columns from the rows. A column that no row has
-  is a 400 that names it and suggests `prepare`. A row without a number in every feature column keeps its place
-  and gets `null`, which `evaluate` skips. When the time steps of the model and of the rows are both known, they
-  must be the same. Models made by `fit` are predicted as before.
+- `predict` reads the model's feature columns from the rows. A column that no row has is a 400 that names it and
+  suggests `prepare`. A row without a number in every feature column keeps its place and gets `null`, which
+  `evaluate` skips. When the time steps of the model and of the rows are both known, they must be the same.
 - `prepare` (`{"op": "prepare", "model": "<name>"}`) runs the model's recipe on the rows: the result is the same
-  as writing the recipe's steps by hand. It is for models made by `train`; a model made by `fit` gets a 400 saying
-  that it builds its inputs itself. An error inside the recipe names the model and the recipe step:
+  as writing the recipe's steps by hand. An error inside the recipe names the model and the recipe step:
   `steps[0] prepare: the recipe of warm, steps[0] map: unknown field temp_c in 'temp_c > 25'`.
 - A recipe to run may only hold `lag` and `map` steps (`services/recipe.py`, `check_recipe`), checked before it is
-  parsed like a chain: this matters once recipes come from other sandboxes (task 7).
+  parsed like a chain: this matters for recipes that come from other sandboxes.
 - Operations get the parser's `recipe_steps` through `RunContext.parse_steps`, so that they do not depend on the
-  parser; `forecast` uses it too.
+  parser.
 
-**`forecast` as built (task 5, `operations/ml/stepping.py`)**
+**`forecast` (task 5, `operations/ml/forecast.py`)**
 
 - It takes the rows as they come before the recipe (after the `reduce`): `ts` and the target. At each step it adds
   the next row (`ts`, an empty target, and the series' `by` fields), runs the recipe on it and on the rows its lags
   reach back to (the largest lag of each `lag` step, added up), reads the model's inputs from the new row,
-  predicts, and fills in the value. The next step's lags read that value: a recursive forecast, as for `fit`.
+  predicts, and fills in the value. The next step's lags read that value: a recursive forecast.
 - One step ahead it gives the same value as `prepare` + `predict` on the actual rows (they read the same inputs).
 - The inputs may only come from `ts` and earlier values. An input made from a field that future rows do not have
   (weather, say) is a 400 that names the recipe step and the field; forecasting with such inputs would need the
@@ -958,40 +1011,47 @@ generator fills in when a workflow lacks it. Agreed with the user on 2026-11-23.
 - With `by` in the recipe, the rows must hold one series; several are a 400 that asks to filter them to one.
 - The rows must have the model's time step; a model trained on rows without a known time step cannot step forward.
 
-**`finetune` as built (task 6)**
+**`finetune` (task 6)**
 
 `{"op": "finetune", "model": "mg1_demand", "as": "mg11_from_mg1", "where": "set == 'train'", "alpha": 100}`
 
-- For a source made by `train`: the correction (ridge regression on what the source gets wrong) is learned on the
-  source's feature columns, from the rows where `where` is `True`. A feature that no row has is a 400 that suggests
+- The correction (ridge regression on what the source gets wrong) is learned on the source's feature columns, from
+  the rows where `where` is `True` (all rows without it). A feature that no row has is a 400 that suggests
   `prepare`; rows without a number in every column are skipped and counted; at least 10 rows must remain.
 - **The rows pass through**, so one straight chain can adapt, predict with both models, and compare: `prepare`,
   the split `map`, `finetune`, `predict` (source), `predict` (adapted), `filter`, `evaluate` or `map` + `reduce`.
-  Before, this needed a `join` on a constant.
+  With `fit`, this needed a `join` on a constant.
 - The adapted model's card: `kind: "adapted"`, `source_model`, the source's `algo` and `params` with
   `finetune_alpha`, the source's `features` and **recipe** (its inputs are the source's), `rows` learned from.
-  `prepare` and `forecast` work with it.
-- `where` is for sources made by `train`, `holdout` for sources made by `fit` (which still return the card row);
-  the other combination is a 400 that says which to use. `holdout` goes when `fit` goes (task 8).
 - On the UC3 data (MG1's model, three days of MG11 to learn from, the fourth to test), the adapted model has a
   smaller error than MG1's model on the test day (`tests/test_finetune_columns.py`).
 
-**Sharing as built (task 7)**
+**Removing `fit`, and the scores on the card (task 8)**
 
-- The export of a model made by `train` is its card plus `format`, `coef` and `intercept`, as before; the card
-  already holds `features` and `recipe`, so the record carries them. It has no `lags` or `calendar`.
-- `ModelRecord` tells the two kinds apart by `recipe`: with it, `features` are required (different names, without
-  the target, one `coef` each) and `interval_minutes` may be `null`; without it, `lags`, `calendar` and
-  `interval_minutes` are required, as for `fit`.
-- `load` checks the recipe of such a record with the parser before it saves the model: only `lag` and `map`
-  steps, each readable and with allowed expressions. A refused recipe is a 400 at the `load` step that names the
-  recipe step, e.g. `the recipe of mg12_demand, recipe steps[2]: a recipe may only hold lag and map steps, not
-  'filter'`; nothing is saved.
-- The loaded model (`kind: "loaded"`, `source_model`) keeps the recipe, features and origin fields, so `prepare`,
-  `predict`, `forecast` and `finetune` work with it, and it can be shared on. Adapted models made from a `train`
-  model are shared the same way, with the recipe of their source.
-- `tests/test_model_sharing_recipe.py`: the loaded model predicts and forecasts like the original, in memory and
-  across two sandboxes over HTTP (load, prepare and predict in one request).
+- `fit`, `holdout` (of `fit` and `finetune`), the inputs built inside the operators, and the plain-numbers export
+  are gone. The policy files have no `fit` rule. A chain with `fit` is a 400: `unknown operator 'fit'`; with
+  `holdout`, `unknown key`.
+- A model that `fit` saved before (its card has no recipe) stays listed by `GET /models`; using or exporting it is
+  a 400 that asks to train it again, and its file is never unpickled.
+- `evaluate` with `"model": "<name>"` writes `mae`, `rmse`, `mape`, `evaluated_rows`, `evaluated_from` and
+  `evaluated_to` on that model's card, and its row starts with `"model": "<name>"`. A training recipe ends with it,
+  so its output names the model and its score.
+- The use-case recipes (`tests/resources/recipes/`) are training workflows. `demand_model` tests on every 7th day
+  of the month (`ts.day % 7 == 0`), since it does not know where its data end; UC3's `local` and `adapted` test on
+  the last day of the history (`${validation_from}`), as every UC3 candidate is scored on the same day. The UC3
+  results barely moved (section 16).
+- `examples/train_mg1_demand.json` and `examples/finetune_mg1_to_mg12.json` are step-by-step chains;
+  `tests/integration/` holds five request bodies (train, evaluate, fine-tune, transfer to a second sandbox,
+  forecast).
 
-Open: whether `evaluate` gets a `"model"` option that writes its scores on that model's card (the card of `train`
-has no `mae`, since `train` does not test).
+**Sharing as files (task 9)**
+
+- Task 7 shared models as plain numbers (`coef`, `intercept`), so only linear models could go. On 2026-11-23 the
+  user chose to share the model's files instead: the card and the `.joblib` file. Every algorithm can be shared;
+  unpickling runs the exporter's code, which is accepted because every run of the sandbox is isolated.
+- The export record, the checks of `load` and the security limits are in section 11, "Sharing models".
+- Every card has `saved_with` (Python, scikit-learn and joblib versions) from the moment it is saved; `load` refuses
+  a file saved with another scikit-learn major.minor version.
+- `tests/test_model_sharing.py`: every algorithm, in memory and across two sandboxes over HTTP, predicts the same
+  after loading; a changed file, another scikit-learn version, a file that is not a model, a card that disagrees
+  with its file, and a recipe that is not `lag` and `map` are refused, and nothing is saved.

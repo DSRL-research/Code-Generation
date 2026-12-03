@@ -1,92 +1,104 @@
-"""Sharing models between sandboxes (DESIGN.md sections 11 and 17).
+"""Sharing models between sandboxes (DESIGN.md section 11, "Sharing models").
 
-A model leaves its sandbox as a ModelRecord of plain numbers (GET /models/{name}/export), and enters another one
-through the load operator. No file of another sandbox is ever unpickled. A model travels with its features and its
-recipe, so that prepare and forecast work in the sandbox that loads it.
+A model leaves its sandbox as one record (GET /models/{name}/export): its card, its .joblib file in base64, the
+file's sha256, and the library versions that saved it. It enters another sandbox through the load operator, which
+checks the record, the hash and the versions, unpickles the file, and checks that the file holds the model the card
+describes. Any algorithm can be shared: linear, gbr, mlp, and models adapted from them.
 
-Linear models can be shared: those trained with algo "linear", and those adapted from them (finetune adds a linear
-correction, so source + correction is again one linear model). gbr and mlp models cannot be shared yet.
+Unpickling the file runs code written by the exporting sandbox. That is accepted because every run of the sandbox
+is isolated; the hash only shows the file was not damaged on the way, not who made it.
 """
 
-from datetime import timedelta
+import base64
+import binascii
+import hashlib
+import io
+from datetime import UTC, datetime
 from typing import Any
 
-import numpy as np
+import joblib
 from pydantic import ValidationError
-from sklearn.linear_model import Ridge
 
 from src.exceptions import ChainError
 from src.ml.features import ColumnSpec
-from src.ml.trained import AdaptedEstimator, TrainedModel, make_card
+from src.ml.trained import TrainedModel
 from src.models.model_record import FORMAT, ModelRecord
 from src.models.rows import Row
-from src.store.model_store import check_name
+from src.store.model_store import check_name, library_versions
 
 MAX_ERRORS = 3
-
-
-class LinearWeights:
-    """A linear model given by its numbers: what a loaded model predicts with."""
-
-    def __init__(self, coef: list[float], intercept: float) -> None:
-        self.coef = np.asarray(coef, dtype=float)
-        self.intercept = float(intercept)
-
-    def predict(self, features: Any) -> np.ndarray:
-        return np.asarray(features, dtype=float) @ self.coef + self.intercept
-
-
-def linear_parts(estimator: Any) -> tuple[list[float], float] | None:
-    """(coef, intercept) of a linear estimator, or None if it is not linear."""
-    if isinstance(estimator, LinearWeights):
-        return [float(value) for value in estimator.coef], estimator.intercept
-    if isinstance(estimator, Ridge):
-        return [float(value) for value in estimator.coef_], float(estimator.intercept_)
-    if isinstance(estimator, AdaptedEstimator):
-        source, residual = linear_parts(estimator.source), linear_parts(estimator.residual)
-        if source is None or residual is None:
-            return None
-        coef = [a + b for a, b in zip(source[0], residual[0], strict=True)]
-        return coef, source[1] + residual[1]
-    return None
+_NOT_CARD = ("format", "file", "sha256", "export")
 
 
 def shareable(card: dict[str, Any]) -> bool:
-    """Whether a model can be exported, from its card. An adapted model keeps the algo of its source, and a loaded
-    model is linear, so the algo says it. A card without a recipe is a model of fit, which is gone."""
-    return card.get("algo") == "linear" and "recipe" in card
+    """Whether a model can be exported, from its card: any model with a recipe (a card without one is a model of
+    fit, which is gone)."""
+    return "recipe" in card
 
 
-def export_record(model: TrainedModel) -> dict[str, Any]:
-    """The model as one record: its card (with its features and recipe), and the numbers to predict with."""
-    parts = linear_parts(model.estimator)
-    if parts is None:
-        raise ChainError(
-            f"{model.name} is a {model.card.get('algo')} model; only linear models can be exported for now"
-        )
-    coef, intercept = parts
-    return {"format": FORMAT, **model.card, "coef": coef, "intercept": intercept}
+def export_record(card: dict[str, Any], file: bytes) -> dict[str, Any]:
+    """The model as one record: its card and its file."""
+    return {
+        "format": FORMAT,
+        **card,
+        "saved_with": card.get("saved_with") or library_versions(),
+        "file": base64.b64encode(file).decode("ascii"),
+        "sha256": hashlib.sha256(file).hexdigest(),
+    }
 
 
 def model_from_record(record: Row, name: str | None = None) -> TrainedModel:
-    """The model a record describes, saved as `name` (default: the name in the record), with kind "loaded".
+    """The model a record holds, to be saved as `name` (default: the name in the record), with kind "loaded".
 
-    Its card keeps where it comes from: source_model is the name in the record; rows, first_ts, last_ts, mae, rmse
-    and mape describe its training and its scores in the sandbox that exported it. The recipe is checked here for
-    its shape only; the load operator checks its steps as a chain.
+    Its card is the card of the record, with where it comes from: source_model is the name in the record; rows,
+    first_ts, last_ts and the scores describe its training in the sandbox that exported it. The recipe is checked
+    here for its shape only; the load operator checks its steps as a chain.
     """
     try:
         checked = ModelRecord.model_validate(record)
     except ValidationError as error:
         raise ChainError(f"the record is not a model that can be loaded: {_describe(error)}") from None
     output = check_name(name or checked.name)
-    interval = timedelta(minutes=checked.interval_minutes) if checked.interval_minutes is not None else None
-    spec = ColumnSpec(checked.target, tuple(checked.features), interval)
-    card = make_card(output, "linear", {}, spec, tuple(checked.recipe), [], 0, 0, kind="loaded",
-                     source_model=checked.name)  # fmt: skip
-    origin = ("rows", "skipped_rows", "first_ts", "last_ts", "mae", "rmse", "mape")
-    card.update({key: getattr(checked, key) for key in origin})
-    return TrainedModel(output, LinearWeights(checked.coef, checked.intercept), spec, card)
+    _check_versions(checked)
+    stored = _unpickle(_file_of(checked))
+    spec = stored["spec"]
+    if spec.target != checked.target or list(spec.features) != checked.features:
+        raise ChainError("the file and the card disagree on the model's target or features")
+    card = {key: value for key, value in record.items() if key not in _NOT_CARD}
+    card.update(name=output, kind="loaded", source_model=checked.name,
+                created_at=datetime.now(UTC).isoformat(timespec="seconds"))  # fmt: skip
+    return TrainedModel(output, stored["estimator"], spec, card)
+
+
+def _file_of(record: ModelRecord) -> bytes:
+    try:
+        file = base64.b64decode(record.file, validate=True)
+    except (binascii.Error, ValueError):
+        raise ChainError("the file of the record is not base64") from None
+    if hashlib.sha256(file).hexdigest() != record.sha256:
+        raise ChainError("the file does not match its sha256: it was changed or damaged on the way")
+    return file
+
+
+def _check_versions(record: ModelRecord) -> None:
+    """A file pickled by another scikit-learn version (major.minor) may not load, or may predict differently."""
+    theirs, ours = record.saved_with.scikit_learn, library_versions()["scikit-learn"]
+    if theirs.split(".")[:2] != ours.split(".")[:2]:
+        raise ChainError(f"the model was saved with scikit-learn {theirs}; this sandbox has {ours}")
+
+
+def _unpickle(file: bytes) -> dict[str, Any]:
+    try:
+        stored = joblib.load(io.BytesIO(file))
+    except Exception as error:  # a file that is not a joblib file can fail in many ways
+        raise ChainError(f"the file cannot be read as a model: {type(error).__name__}") from None
+    if (
+        not isinstance(stored, dict)
+        or not isinstance(stored.get("spec"), ColumnSpec)
+        or not callable(getattr(stored.get("estimator"), "predict", None))
+    ):
+        raise ChainError("the file does not hold a model: an estimator and its inputs")
+    return stored
 
 
 def _describe(error: ValidationError) -> str:
