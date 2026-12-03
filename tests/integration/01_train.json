@@ -9,5 +9,6 @@
      "day_cos": "cos(2 * pi * ts.weekday() / 7)"}},
    {"op": "train", "model": "mg1_demand_v3", "target": "kw",
     "features": ["kw_lag_1", "kw_lag_2", "kw_lag_24", "hour_sin", "hour_cos", "day_sin", "day_cos"],
-    "algo": "linear"},
+    "algo": "mlp",
+    "params": {"hidden": 64, "layers": 2, "alpha": 0.001, "learning_rate": 0.001, "max_iter": 1000}},
    {"op": "top", "n": 3, "by": "ts"}]}

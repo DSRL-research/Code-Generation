@@ -1,6 +1,6 @@
-"""The trained models as assets: their cards, and, for the models that can be shared, their export.
+"""The trained models as assets: their cards, and their export.
 
-The export is one record of plain numbers (src/models/model_record.py), never the model file. Its link is what
+The export is one record: the model's card and its .joblib file (src/models/model_record.py). Its link is what
 another sandbox gives to the load operator: {"op": "load", "from": {"source": "<link>"}}.
 """
 
@@ -31,11 +31,12 @@ def get_model(name: str, request: Request, store: ModelStoreDep) -> Any:
 
 @router.get("/{name}/export", name="export_model")
 def export_model(name: str, store: ModelStoreDep) -> Any:
-    """The model as a source of one record: its card and the numbers to predict with. 400 for a model that cannot
-    be shared yet (gbr)."""
+    """The model as a source of one record: its card, its .joblib file (base64), the file's sha256, and the library
+    versions that saved it. 400 for a model of the old fit operator."""
     if store.card(name) is None:
         return _no_model(name)
-    return [export_record(store.load(name))]
+    model = store.load(name)  # refuses a model of fit, which has no recipe
+    return [export_record(model.card, store.file_bytes(name))]
 
 
 def _with_export_link(card: dict[str, Any], request: Request) -> dict[str, Any]:

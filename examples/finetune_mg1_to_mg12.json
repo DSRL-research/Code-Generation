@@ -1,4 +1,16 @@
-{"source": "http://localhost:4001/microgrids/12/readings?start=2026-07-20&end=2026-07-26",
+{"source": "http://localhost:4001/microgrids/12/readings?start=2026-07-20&end=2026-07-30",
  "steps": [
    {"op": "reduce", "window": "1h", "aggregate": {"kw": "mean"}},
-   {"op": "finetune", "model": "mg1_demand", "as": "mg12_from_mg1", "holdout": 24}]}
+   {"op": "prepare", "model": "mg1_demand"},
+   {"op": "map", "set": {"set": "'test' if ts >= '2026-07-27' else 'train'"}},
+   {"op": "finetune", "model": "mg1_demand", "as": "mg12_from_mg1", "where": "set == 'train'"},
+   {"op": "predict", "model": "mg1_demand", "as": "kw_base"},
+   {"op": "predict", "model": "mg12_from_mg1", "as": "kw_adapted"},
+   {"op": "filter", "where": "set == 'test'"},
+   {"op": "map", "set": {
+     "err_base": "abs(kw - kw_base)", "err_adapted": "abs(kw - kw_adapted)",
+     "adapted_closer": "1 if abs(kw - kw_adapted) < abs(kw - kw_base) else 0"}},
+   {"op": "reduce", "aggregate": {
+     "hours": "count(kw)", "mae_base": "mean(err_base)", "mae_adapted": "mean(err_adapted)",
+     "hours_adapted_closer": "sum(adapted_closer)"}},
+   {"op": "collect", "decimals": 1}]}

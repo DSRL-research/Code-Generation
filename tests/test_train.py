@@ -119,9 +119,9 @@ def test_train_is_checked_when_the_chain_is_parsed(change: dict[str, Any], messa
 
 def test_the_export_of_a_trained_model_carries_its_features_and_recipe(store: ModelStore) -> None:
     run(chain(LAG, INPUTS, TRAIN), {LINK: DAYS}, models=store)
-    record = export_record(store.load("mg1_demand"))
-    assert record["format"] == "linear" and record["features"] == FEATURES and record["recipe"] == [LAG, INPUTS]
-    assert len(record["coef"]) == len(FEATURES) and "lags" not in record
+    record = export_record(store.card("mg1_demand"), store.file_bytes("mg1_demand"))  # type: ignore[arg-type]
+    assert record["format"] == "joblib" and record["features"] == FEATURES and record["recipe"] == [LAG, INPUTS]
+    assert record["file"] and len(record["sha256"]) == 64
 
 
 def test_over_http_the_card_shows_the_recipe(sandbox: TestClient, source_server: SourceServer) -> None:

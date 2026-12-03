@@ -1,15 +1,19 @@
-"""Sharing models between sandboxes: GET /models/{name}/export and the load operator (DESIGN.md sections 11, 17).
+"""Sharing models between sandboxes: GET /models/{name}/export and the load operator (DESIGN.md section 11).
 
-Each node has its own sandbox and its own model store. Node 12 trains a model; node 11 loads it by its link, makes
-its inputs with the model's recipe, uses it, adapts it, and can share it on. The data are the hourly readings of
-tests/resources/microgrids/.
+Each node has its own sandbox and its own model store. Node 12 trains a model; node 11 loads it by its link (the
+model's card and its .joblib file), makes its inputs with the model's recipe, uses it, adapts it, and can share it
+on. Any algorithm can be shared. The data are the hourly readings of tests/resources/microgrids/.
 """
 
+import base64
+import hashlib
+import io
 import math
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import joblib
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,9 +21,10 @@ from src.exceptions import ChainError
 from src.main import create_app
 from src.ml.sharing import export_record
 from src.store import ModelStore
+from src.store.model_store import library_versions
 from tests.conftest import SourceServer
 from tests.nodes import Nodes, node_settings
-from tests.utils import mg_rows, rows, run, source_rows, t
+from tests.utils import mg_rows, run, source_rows
 
 LINK = "http://test/mg"
 MODEL_LINK = "http://node12/models/mg12_demand/export"
@@ -34,6 +39,7 @@ LOAD = {"op": "load", "from": {"source": MODEL_LINK}}
 SPLIT = {"op": "map", "set": {"set": "'test' if ts >= '2026-07-18' else 'train'"}}
 MG11_LATER = mg_rows(11, "2026-07-18", "2026-07-21")  # the 18th only gives the lags
 NOW = "2026-07-18"  # node 12's model is trained up to the end of this day
+ALGORITHMS = [("linear", {}), ("gbr", {"n_estimators": 20}), ("mlp", {"hidden": 16})]
 
 
 def chain(*steps: dict[str, Any], source: str = LINK) -> dict[str, Any]:
@@ -58,7 +64,7 @@ def assert_close(first: list[float], second: list[float]) -> None:
 @pytest.fixture
 def store12(tmp_path: Path) -> ModelStore:
     store = ModelStore(tmp_path / "node12")
-    run(chain(LAG, INPUTS, TRAIN), {LINK: mg_rows(12, end="2026-07-18")}, models=store)
+    run(chain(LAG, INPUTS, TRAIN), {LINK: mg_rows(12, end=NOW)}, models=store)
     return store
 
 
@@ -67,102 +73,106 @@ def store11(tmp_path: Path) -> ModelStore:
     return ModelStore(tmp_path / "node11")
 
 
+def exported(store: ModelStore, name: str = "mg12_demand") -> dict[str, Any]:
+    """What GET /models/{name}/export replies with: one record."""
+    return export_record(store.card(name), store.file_bytes(name))  # type: ignore[arg-type]
+
+
 def load(store: ModelStore, record: dict[str, Any], step: dict[str, Any] = LOAD) -> list[dict[str, Any]]:
     """Runs a chain whose only step is `step` (a load), with `record` as the reply of MODEL_LINK."""
     return run(chain(step), {LINK: MG11_LATER, MODEL_LINK: source_rows([record])}, models=store)
 
 
-def test_the_export_is_the_card_with_the_numbers(store12: ModelStore) -> None:
-    record = export_record(store12.load("mg12_demand"))
-    assert record["format"] == "linear" and record["features"] == FEATURES and record["recipe"] == [LAG, INPUTS]
-    assert len(record["coef"]) == len(FEATURES) and isinstance(record["intercept"], float)
+def test_the_export_is_the_card_with_the_file(store12: ModelStore) -> None:
+    record = exported(store12)
+    assert record["format"] == "joblib" and record["features"] == FEATURES and record["recipe"] == [LAG, INPUTS]
+    file = base64.b64decode(record["file"])
+    assert file == store12.file_bytes("mg12_demand") and record["sha256"] == hashlib.sha256(file).hexdigest()
+    assert record["saved_with"] == library_versions()
 
 
-def test_a_loaded_model_prepares_and_predicts_like_the_one_it_was_exported_from(
-    store12: ModelStore, store11: ModelStore
+@pytest.mark.parametrize(("algo", "params"), ALGORITHMS)
+def test_any_model_predicts_after_loading_as_it_did_before(
+    store12: ModelStore, store11: ModelStore, algo: str, params: dict[str, Any]
 ) -> None:
-    assert load(store11, export_record(store12.load("mg12_demand"))) == MG11_LATER.items  # the rows pass through
-    assert_close(predictions(store11, "mg12_demand"), predictions(store12, "mg12_demand"))
+    train = {**TRAIN, "model": f"mg12_{algo}", "algo": algo, "params": params}
+    run(chain(LAG, INPUTS, train), {LINK: mg_rows(12, "2026-07-01", NOW)}, models=store12)
+    assert load(store11, exported(store12, f"mg12_{algo}")) == MG11_LATER.items  # the rows pass through
+    assert_close(predictions(store11, f"mg12_{algo}"), predictions(store12, f"mg12_{algo}"))
+    assert store11.card(f"mg12_{algo}")["algo"] == algo
+
+
+def test_the_loaded_card_keeps_the_origin(store12: ModelStore, store11: ModelStore) -> None:
+    load(store11, exported(store12))
     card, origin = store11.card("mg12_demand"), store12.card("mg12_demand")
-    assert card["kind"] == "loaded" and card["source_model"] == "mg12_demand" and card["algo"] == "linear"
-    for field in ("recipe", "features", "target", "interval_minutes", "rows", "skipped_rows", "first_ts", "last_ts"):
+    assert card["kind"] == "loaded" and card["source_model"] == "mg12_demand"
+    for field in ("algo", "params", "recipe", "features", "target", "interval_minutes", "rows", "first_ts", "last_ts"):
         assert card[field] == origin[field], field  # what it predicts from, and how it was trained at its origin
+    assert "file" not in card and "sha256" not in card and card["saved_with"] == library_versions()
 
 
 def test_a_loaded_model_forecasts_like_the_one_it_was_exported_from(store12: ModelStore, store11: ModelStore) -> None:
-    load(store11, export_record(store12.load("mg12_demand")))
+    load(store11, exported(store12))
     step = chain({"op": "forecast", "model": "mg12_demand", "steps": 6, "as": "load"})
     on_11, on_12 = (run(step, {LINK: MG11_LATER}, models=store) for store in (store11, store12))
     assert_close([row["load"] for row in on_11], [row["load"] for row in on_12])
 
 
 def test_as_names_the_loaded_model(store12: ModelStore, store11: ModelStore) -> None:
-    load(store11, export_record(store12.load("mg12_demand")), {**LOAD, "as": "from_mg12"})
+    load(store11, exported(store12), {**LOAD, "as": "from_mg12"})
     assert store11.names() == ["from_mg12"]
     assert store11.card("from_mg12")["source_model"] == "mg12_demand"
 
 
-def test_an_adapted_model_is_shared_as_one_linear_model_with_its_source_recipe(
+def test_an_adapted_model_is_shared_with_its_correction_and_its_source_recipe(
     store12: ModelStore, store11: ModelStore
 ) -> None:
     finetune = {"op": "finetune", "model": "mg12_demand", "as": "mg11_from_mg12", "where": "set == 'train'"}
-    run(chain(PREPARE, SPLIT, finetune), {LINK: mg_rows(11, "2026-07-14", "2026-07-18")}, models=store12)
-    record = export_record(store12.load("mg11_from_mg12"))  # source + correction, added up
+    run(chain(PREPARE, SPLIT, finetune), {LINK: mg_rows(11, "2026-07-14", NOW)}, models=store12)
+    record = exported(store12, "mg11_from_mg12")
     assert record["kind"] == "adapted" and record["recipe"] == [LAG, INPUTS]
     load(store11, record)
     assert_close(predictions(store11, "mg11_from_mg12"), predictions(store12, "mg11_from_mg12"))
 
 
-def test_the_record_is_the_model(store11: ModelStore) -> None:
-    """Format "linear": intercept + sum(coef * features); here one feature, the value one hour before."""
-    record = {"format": "linear", "name": "double", "target": "kw", "features": ["kw_lag_1"],
-              "recipe": [{"op": "lag", "field": "kw", "lags": [1]}], "interval_minutes": 60,
-              "coef": [2.0], "intercept": 1.0}  # fmt: skip
-    load(store11, record)
-    hourly = rows({"ts": t("2026-07-01T00:00"), "kw": 5.0}, {"ts": t("2026-07-01T01:00"), "kw": 7.0},
-                  interval_minutes=60)  # fmt: skip
-    [row] = run(chain({"op": "prepare", "model": "double"}, {"op": "predict", "model": "double", "as": "p"}),
-                {LINK: hourly}, models=store11)  # fmt: skip
-    assert row["p"] == 2.0 * 5.0 + 1.0
+def with_file(record: dict[str, Any], file: bytes) -> None:
+    """Puts another file in the record, with its right hash."""
+    record.update(file=base64.b64encode(file).decode("ascii"), sha256=hashlib.sha256(file).hexdigest())
 
 
-@pytest.mark.parametrize(("algo", "params"), [("gbr", {"n_estimators": 5}), ("mlp", {})])
-def test_gbr_and_mlp_models_cannot_be_exported_yet(store12: ModelStore, algo: str, params: dict[str, int]) -> None:
-    train = {**TRAIN, "model": f"mg12_{algo}", "algo": algo, "params": params}
-    run(chain(LAG, INPUTS, train), {LINK: mg_rows(12, "2026-07-10", "2026-07-18")}, models=store12)
-    message = f"mg12_{algo} is a {algo} model; only linear models can be exported for now"
-    with pytest.raises(ChainError, match=message):
-        export_record(store12.load(f"mg12_{algo}"))
-
-
-def _valid_record() -> dict[str, Any]:
-    return {"format": "linear", "name": "mg12_demand", "target": "kw", "interval_minutes": 60.0,
-            "features": FEATURES, "recipe": [LAG, INPUTS], "coef": [0.8, 0.1, 5.0, -3.0, -20.0],
-            "intercept": 12.0}  # fmt: skip
+def pickled(value: Any) -> bytes:
+    buffer = io.BytesIO()
+    joblib.dump(value, buffer)
+    return buffer.getvalue()
 
 
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (lambda r: r.update(format="gbr"), "format: Input should be 'linear'"),
-        (lambda r: r.pop("intercept"), "intercept: Field required"),
+        (lambda r: r.update(format="linear"), "format: Input should be 'joblib'"),
+        (lambda r: r.pop("file"), "file: Field required"),
         (lambda r: r.pop("recipe"), "recipe: Field required"),
-        (lambda r: r.pop("features"), "features: Field required"),
-        (lambda r: r.update(coef=[1.0]), "coef must hold one number per feature: 5, not 1"),
-        (lambda r: r["coef"].__setitem__(0, math.nan), "coef.0: must be a finite number"),
+        (lambda r: r.update(file="not base64!"), "the file of the record is not base64"),
+        (lambda r: r.update(file=base64.b64encode(b"other bytes").decode()),
+         "the file does not match its sha256: it was changed or damaged on the way"),
+        (lambda r: r["saved_with"].update({"scikit-learn": "0.24.2"}),
+         "the model was saved with scikit-learn 0.24.2; this sandbox has"),
+        (lambda r: with_file(r, b"random bytes, not a joblib file"), "the file cannot be read as a model"),
+        (lambda r: with_file(r, pickled({"x": 1})), "the file does not hold a model: an estimator and its inputs"),
+        (lambda r: r.update(features=FEATURES[:-1]), "the file and the card disagree on the model's target or"),
         (lambda r: r.update(features=["kw", *FEATURES[1:]]), "features must be different field names, without"),
-        (lambda r: r.update(interval_minutes=0), "interval_minutes must be more than 0"),
         (lambda r: r.update(name="../models"), "a model name may hold only letters"),
         (lambda r: r["recipe"].append({"op": "filter", "where": "kw > 0"}),
          "the recipe of mg12_demand, recipe steps[2]: a recipe may only hold lag and map steps, not 'filter'"),
         (lambda r: r.update(recipe=[{"op": "map", "set": {"x": "().__class__"}}]), ".__class__ is not allowed"),
-        (lambda r: r.update(recipe=[{"op": "lag", "field": "kw", "lags": [0]}]), "lags must be different whole"),
     ],
 )  # fmt: skip
 def test_a_record_that_is_not_a_model_is_refused(
-    store11: ModelStore, change: Callable[[dict[str, Any]], Any], message: str
+    store12: ModelStore, store11: ModelStore, change: Callable[[dict[str, Any]], Any], message: str
 ) -> None:
-    record = _valid_record()
+    record = exported(store12)
+    record["saved_with"] = dict(record["saved_with"])
+    record["recipe"] = list(record["recipe"])
     change(record)
     with pytest.raises(ChainError) as error:
         load(store11, record)
@@ -171,8 +181,8 @@ def test_a_record_that_is_not_a_model_is_refused(
     assert store11.names() == []  # nothing was saved
 
 
-def test_the_chain_under_from_must_give_one_record(store11: ModelStore) -> None:
-    two = source_rows([_valid_record(), _valid_record()])
+def test_the_chain_under_from_must_give_one_record(store12: ModelStore, store11: ModelStore) -> None:
+    two = source_rows([exported(store12), exported(store12)])
     with pytest.raises(ChainError, match='the chain under "from" must give one record, a model, not 2'):
         run(chain(LOAD), {LINK: MG11_LATER, MODEL_LINK: two}, models=store11)
 
@@ -223,7 +233,8 @@ def test_a_model_card_gives_the_link_of_its_export(node12: TestClient) -> None:
     card = node12.get("/models/mg12_demand").json()
     assert card["export"] == "http://testserver/models/mg12_demand/export"
     [record] = node12.get(card["export"]).json()
-    assert record["name"] == "mg12_demand" and record["format"] == "linear" and record["recipe"] == [LAG, INPUTS]
+    assert record["name"] == "mg12_demand" and record["format"] == "joblib" and record["recipe"] == [LAG, INPUTS]
+    assert len(base64.b64decode(record["file"])) > 0
     assert [listed["export"] for listed in node12.get("/models").json()] == [card["export"]]
 
 
@@ -242,6 +253,23 @@ def test_another_sandbox_loads_prepares_and_predicts_in_one_request(
     assert card["export"] == "http://testserver/models/mg12_demand/export"  # node 11 can share it on
 
 
+@pytest.mark.parametrize(("algo", "params"), ALGORITHMS[1:])
+def test_gbr_and_mlp_models_go_over_http_too(
+    node12: TestClient, node11: TestClient, source_server: SourceServer, algo: str, params: dict[str, Any]
+) -> None:
+    train = {**TRAIN, "model": f"mg12_{algo}", "algo": algo, "params": params}
+    july = mg12_link(source_server, start="2026-07-01", end=NOW)
+    trained = node12.post("/chains/run", json=chain(LAG, INPUTS, train, source=july))
+    assert trained.status_code == 200, trained.text
+    later = mg11_link(source_server, NOW, "2026-07-20")
+    use = [{"op": "prepare", "model": f"mg12_{algo}"}, {"op": "predict", "model": f"mg12_{algo}", "as": "p"}]
+    load_it = {"op": "load", "from": {"source": f"http://node12/models/mg12_{algo}/export"}}
+    on_node11 = node11.post("/chains/run", json=chain(load_it, *use, source=later))
+    on_node12 = node12.post("/chains/run", json=chain(*use, source=later))
+    assert on_node11.status_code == 200, on_node11.text
+    assert_close([row["p"] for row in on_node11.json()], [row["p"] for row in on_node12.json()])
+
+
 def test_another_sandbox_adapts_and_scores_the_loaded_model_in_one_request(
     node11: TestClient, source_server: SourceServer
 ) -> None:
@@ -257,7 +285,7 @@ def test_another_sandbox_adapts_and_scores_the_loaded_model_in_one_request(
     card = node11.get("/models/mg11_from_mg12").json()
     assert card["kind"] == "adapted" and card["source_model"] == "mg12_demand" and card["rows"] == 3 * 24
     assert card["mae"] == scores["mae"]
-    [record] = node11.get("/models/mg11_from_mg12/export").json()  # adapted from a linear model: shareable
+    [record] = node11.get("/models/mg11_from_mg12/export").json()  # and node 11 can share it on
     assert record["kind"] == "adapted" and record["mae"] == scores["mae"]
 
 
@@ -266,25 +294,6 @@ def test_check_lists_the_model_link_without_fetching_it(node11: TestClient, sour
     reply = node11.post("/chains/check", json=chain(LOAD, source=source))
     assert reply.json() == {"sources": [{"link": source, "raw": None}, {"link": MODEL_LINK, "raw": None}]}
     assert node11.get("/models").json() == []
-
-
-def test_a_gbr_model_has_no_export(node12: TestClient, node11: TestClient, source_server: SourceServer) -> None:
-    train = {**TRAIN, "model": "mg12_gbr", "algo": "gbr", "params": {"n_estimators": 5}}
-    node12.post("/chains/run", json=chain(LAG, INPUTS, train, source=mg12_link(source_server, start="2026-07-10",
-                                                                              end=NOW)))  # fmt: skip
-    assert "export" not in node12.get("/models/mg12_gbr").json()
-    reply = node12.get("/models/mg12_gbr/export")
-    assert reply.status_code == 400
-    assert reply.json() == {"error": "mg12_gbr is a gbr model; only linear models can be exported for now"}
-
-    load_gbr = {"op": "load", "from": {"source": "http://node12/models/mg12_gbr/export"}}
-    day = mg11_link(source_server, "2026-07-19", "2026-07-19")
-    reply = node11.post("/chains/run", json=chain(load_gbr, source=day))
-    assert reply.status_code == 400
-    assert reply.json()["error"] == (
-        "steps[0].from.source: http://node12/models/mg12_gbr/export: mg12_gbr is a gbr model; only linear models "
-        "can be exported for now"
-    )
 
 
 def test_an_unknown_model_has_no_export(node12: TestClient) -> None:

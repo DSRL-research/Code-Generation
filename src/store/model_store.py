@@ -1,19 +1,23 @@
 """ModelStore: the trained models of this sandbox, one pair of files per model.
 
-  <folder>/<name>.joblib   the estimator and its features
+  <folder>/<name>.joblib   the estimator and its inputs (ColumnSpec)
   <folder>/<name>.json     the card: the model as an asset (GET /models, GET /models/{name})
 
-joblib files are loaded only from this folder, which only this sandbox writes: loading a joblib file from
-someone else can run arbitrary code. Models move between sandboxes as plain numbers instead (src/ml/sharing.py:
-GET /models/{name}/export, and the load operator). A model saved again under the same name replaces the old one.
+A model moves to another sandbox as both files (src/ml/sharing.py: GET /models/{name}/export, and the load
+operator). Loading a joblib file runs code from the sandbox that wrote it; that is accepted because every run of the
+sandbox is isolated (DESIGN.md section 11, "Sharing models"). Each card says which library versions saved the file
+(`saved_with`), since a file pickled by another scikit-learn version may not load or may predict differently.
+A model saved again under the same name replaces the old one.
 """
 
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
 import joblib
+import sklearn
 
 from src.exceptions import ChainError
 from src.ml.trained import TrainedModel
@@ -28,6 +32,12 @@ def check_name(name: str) -> str:
     return name
 
 
+def library_versions() -> dict[str, str]:
+    """The versions that a model file depends on."""
+    python = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return {"python": python, "scikit-learn": sklearn.__version__, "joblib": joblib.__version__}
+
+
 class ModelStore:
     def __init__(self, folder: Path) -> None:
         self._folder = Path(folder)
@@ -36,7 +46,8 @@ class ModelStore:
         check_name(model.name)
         self._folder.mkdir(parents=True, exist_ok=True)
         joblib.dump({"estimator": model.estimator, "spec": model.spec}, self._artifact(model.name))
-        self._card_file(model.name).write_text(json.dumps(model.card, indent=2))
+        card = {**model.card, "saved_with": library_versions()}
+        self._card_file(model.name).write_text(json.dumps(card, indent=2))
 
     def load(self, name: str) -> TrainedModel:
         card = self.card(name)
@@ -48,6 +59,11 @@ class ModelStore:
             )
         stored = joblib.load(self._artifact(name))
         return TrainedModel(name, stored["estimator"], stored["spec"], card)
+
+    def file_bytes(self, name: str) -> bytes:
+        """The model file as it is stored: what the export sends."""
+        check_name(name)
+        return self._artifact(name).read_bytes()
 
     def update_card(self, name: str, changes: dict[str, Any]) -> dict[str, Any]:
         """Writes `changes` on the card of a model (evaluate writes its scores there) and returns the card."""
